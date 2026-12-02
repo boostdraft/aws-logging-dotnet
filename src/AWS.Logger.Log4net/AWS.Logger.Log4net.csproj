@@ -1,7 +1,7 @@
 ﻿<Project Sdk="Microsoft.NET.Sdk">
   
   <PropertyGroup>
-    <TargetFrameworks>netstandard2.0;net45</TargetFrameworks>
+    <TargetFrameworks>netstandard2.0;net462</TargetFrameworks>
     
     <Description>An AWS Log4net appender that records logging messages to Amazon CloudWatch Logs.</Description>
     <Authors>Amazon Web Services</Authors>
@@ -36,7 +36,7 @@
   </ItemGroup>
  
    <ItemGroup>
-    <PackageReference Include="log4net" Version="2.0.15" />
+    <PackageReference Include="log4net" Version="3.3.0" />
   </ItemGroup>
 
 </Project>
