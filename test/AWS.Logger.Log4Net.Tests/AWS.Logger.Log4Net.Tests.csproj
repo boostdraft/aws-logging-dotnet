@@ -40,8 +40,4 @@
     <PackageReference Include="AWSSDK.SecurityToken" Version="3.7.300.75" />
   </ItemGroup>
 
-  <ItemGroup Condition=" '$(TargetFramework)' == 'net45' ">
-    <PackageReference Include="log4net" Version="3.3.0" />
-  </ItemGroup>
-
 </Project>
