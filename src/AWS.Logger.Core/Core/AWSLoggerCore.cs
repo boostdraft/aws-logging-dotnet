@@ -40,8 +40,8 @@ namespace AWS.Logger.Core
         private volatile FlushTimeoutRecord _lastFlushTimeout;
         // True while the log stream has never been set up and the last attempt to set it up failed
         private volatile bool _isFirstStreamSetupFailing;
-        // Stopwatch timestamp of when the monitor started setting up the log stream; 0 until then
-        private long _streamSetupStartTimestamp;
+        // When this logger was created. A flush uses it only while the logger has never connected
+        private readonly long _createdTimestamp = Stopwatch.GetTimestamp();
 
         /// <summary>
         /// Internal CloudWatch Logs client
@@ -227,13 +227,15 @@ namespace AWS.Logger.Core
             if (!_pendingMessageQueue.IsEmpty || !_repo.IsEmpty)
             {
                 TimeSpan flushWait = _config.FlushTimeout;
+                // _currentStreamName stays null until the logger has connected (set up its log stream) once
                 if (_currentStreamName == null)
                 {
-                    // Nothing can be sent until the log stream is set up, and a setup that has not
-                    // answered within one FlushTimeout is unlikely to answer during this flush
+                    // Nothing can be sent before the logger connects. If the last attempt failed, or the logger
+                    // was created more than one FlushTimeout ago and still hasn't connected, the service is
+                    // unreachable and waiting would only delay the caller (e.g. Word closing)
                     if (_isFirstStreamSetupFailing)
                         return;
-                    flushWait = _config.FlushTimeout - ElapsedSinceStreamSetupStarted();
+                    flushWait = _config.FlushTimeout - ElapsedSinceCreated();
                     if (flushWait <= TimeSpan.Zero)
                         return;
                 }
@@ -275,14 +277,8 @@ namespace AWS.Logger.Core
             }
         }
 
-        // Zero until the monitor has started setting up the log stream
-        private TimeSpan ElapsedSinceStreamSetupStarted()
-        {
-            long start = Interlocked.Read(ref _streamSetupStartTimestamp);
-            if (start == 0)
-                return TimeSpan.Zero;
-            return TimeSpan.FromSeconds((double)(Stopwatch.GetTimestamp() - start) / Stopwatch.Frequency);
-        }
+        private TimeSpan ElapsedSinceCreated() =>
+            TimeSpan.FromSeconds((double)(Stopwatch.GetTimestamp() - _createdTimestamp) / Stopwatch.Frequency);
 
         // True when a flush timed out, and since that flush started no message was queued and no service call succeeded
         private bool HasFlushTimedOutForQueuedMessages()
@@ -424,7 +420,6 @@ namespace AWS.Logger.Core
         {
             bool executeFlush = false;
 
-            Interlocked.Exchange(ref _streamSetupStartTimestamp, Stopwatch.GetTimestamp());
             while (_currentStreamName == null && !token.IsCancellationRequested)
             {
                 try
