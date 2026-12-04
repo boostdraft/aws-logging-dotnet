@@ -232,6 +232,52 @@ namespace AWS.Logger.UnitTests
             }
         }
 
+        [Fact]
+        public async Task FlushDoesNotWaitWhenStreamSetupHasNotAnsweredForAFlushTimeout()
+        {
+            using (var server = new FakeLogService())
+            {
+                server.Hold(DescribeLogGroups);
+                AWSLoggerCore core = CreateCore(server);
+                try
+                {
+                    await server.WaitForArrivalAsync(DescribeLogGroups);
+                    await Task.Delay(FlushTimeout);
+                    core.AddMessage("first message");
+
+                    Assert.True(TimeOf(core.Flush) <= LongestImmediateReturn);
+                }
+                finally
+                {
+                    server.ReleaseHeldRequests();
+                    core.Close();
+                }
+            }
+        }
+
+        [Fact]
+        public async Task FlushRightAfterStartWaitsOnlyForTheRestOfTheTimeout()
+        {
+            using (var server = new FakeLogService())
+            {
+                server.Hold(DescribeLogGroups);
+                AWSLoggerCore core = CreateCore(server);
+                try
+                {
+                    await server.WaitForArrivalAsync(DescribeLogGroups);
+                    await Task.Delay(TimeSpan.FromSeconds(1));
+                    core.AddMessage("first message");
+
+                    Assert.True(TimeOf(core.Flush) < ShortestFullWait);
+                }
+                finally
+                {
+                    server.ReleaseHeldRequests();
+                    core.Close();
+                }
+            }
+        }
+
         private static AWSLoggerCore CreateCore(FakeLogService server)
         {
             var config = new AWSLoggerConfig(LogGroup)

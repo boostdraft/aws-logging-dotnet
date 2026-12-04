@@ -5,6 +5,7 @@ using Amazon.Runtime.CredentialManagement;
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Reflection;
@@ -38,6 +39,8 @@ namespace AWS.Logger.Core
         private volatile FlushTimeoutRecord _lastFlushTimeout;
         // True while the log stream has never been set up and the last attempt to set it up failed
         private volatile bool _isFirstStreamSetupFailing;
+        // When this logger was created. A flush uses it only while the logger has never connected
+        private readonly long _createdTimestamp = Stopwatch.GetTimestamp();
 
         /// <summary>
         /// Internal CloudWatch Logs client
@@ -204,9 +207,19 @@ namespace AWS.Logger.Core
 
             if (!_pendingMessageQueue.IsEmpty || !_repo.IsEmpty)
             {
-                // Nothing can be sent until the log stream is set up
-                if (_isFirstStreamSetupFailing)
-                    return;
+                TimeSpan flushWait = _config.FlushTimeout;
+                // _currentStreamName stays null until the logger has connected (set up its log stream) once
+                if (_currentStreamName == null)
+                {
+                    // Nothing can be sent before the logger connects. If the last attempt failed, or the logger
+                    // was created more than one FlushTimeout ago and still hasn't connected, the service is
+                    // unreachable and waiting would only delay the caller (e.g. Word closing)
+                    if (_isFirstStreamSetupFailing)
+                        return;
+                    flushWait = _config.FlushTimeout - ElapsedSinceCreated();
+                    if (flushWait <= TimeSpan.Zero)
+                        return;
+                }
 
                 var timeoutRecord = new FlushTimeoutRecord(Interlocked.Read(ref _successfulServiceCallCount), Interlocked.Read(ref _queuedMessageCount));
                 bool lockTaken = false;
@@ -230,7 +243,7 @@ namespace AWS.Logger.Core
                     }
 
                     // Waiting for Monitor-Task to complete flush
-                    if (!_flushCompletedEvent.Wait(_config.FlushTimeout, _cancelStartSource.Token))
+                    if (!_flushCompletedEvent.Wait(flushWait, _cancelStartSource.Token))
                     {
                         _lastFlushTimeout = timeoutRecord;
                         var serviceUrl = GetServiceUrl();
@@ -244,6 +257,9 @@ namespace AWS.Logger.Core
                 }
             }
         }
+
+        private TimeSpan ElapsedSinceCreated() =>
+            TimeSpan.FromSeconds((double)(Stopwatch.GetTimestamp() - _createdTimestamp) / Stopwatch.Frequency);
 
         // True when a flush timed out, and since that flush started no message was queued and no service call succeeded
         private bool HasFlushTimedOutForQueuedMessages()
