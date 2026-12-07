@@ -1,3 +1,16 @@
+## BoostDraft fork 4.0.3-boostdraft.1 / 5.0.1-boostdraft.1 (based on upstream release 2026-04-29)
+
+### AWS.Logger.Core (4.0.3-boostdraft.1)
+* Add the BoostDraft changes on top of AWS.Logger.Core 4.0.3 (AWSSDK.CloudWatchLogs 4.x):
+  * Do not resend a batch of log events whose PutLogEvents call fails; the batch is dropped and the failure is reported through LogLibraryAlert.
+  * Set the authentication region from `Region` when `ServiceUrl` is set. The optional `AuthenticationRegion` property still overrides it.
+  * Drop log events that are more than 24 hours older than the newest event of the batch before sending, because CloudWatch Logs rejects such batches.
+  * Do not repeat the flush wait: `Close` skips its flush when a flush has already timed out and nothing was queued and no service call succeeded since.
+  * `Flush` returns at once while the log stream has never been set up and the last attempt to set it up failed, and waits only for the rest of `FlushTimeout` while the first attempt is still pending. The log stream name field is volatile because `Flush` reads it on the caller's thread.
+
+### NLog.AWS.Logger (5.0.1-boostdraft.1)
+* Update to the BoostDraft build of AWS.Logger.Core. No code changes.
+
 ## Release 2025-12-15
 
 ### AWS.Logger.Core (4.0.3)
