@@ -25,7 +25,7 @@ namespace AWS.Logger.Core
         #region Private Members
         const string EMPTY_MESSAGE = "\t";
         private ConcurrentQueue<InputLogEvent> _pendingMessageQueue = new ConcurrentQueue<InputLogEvent>();
-        private string _currentStreamName = null;
+        private volatile string _currentStreamName = null;
         private LogEventBatch _repo = new LogEventBatch();
         private CancellationTokenSource _cancelStartSource;
         private SemaphoreSlim _flushTriggerEvent;
