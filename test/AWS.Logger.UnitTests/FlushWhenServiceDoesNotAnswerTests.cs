@@ -5,8 +5,10 @@ using System.IO;
 using System.Linq;
 using System.Net;
 using System.Net.Sockets;
+using System.Reflection;
 using System.Text;
 using System.Threading.Tasks;
+using Amazon.CloudWatchLogs.Model;
 using Amazon.Runtime;
 using AWS.Logger.Core;
 using Xunit;
@@ -278,7 +280,107 @@ namespace AWS.Logger.UnitTests
             }
         }
 
-        private static AWSLoggerCore CreateCore(FakeLogService server)
+        [Fact]
+        public async Task ABatchThatTheServiceRejectsIsDroppedAndNotSentAgain()
+        {
+            using (var server = new FakeLogService())
+            {
+                AWSLoggerCore core = await CreateCoreWithStreamSetUpAsync(server);
+                try
+                {
+                    var alerts = new ConcurrentQueue<Exception>();
+                    core.LogLibraryAlert += (sender, e) => alerts.Enqueue(e.Exception);
+
+                    server.Reject(PutLogEvents);
+                    core.AddMessage("rejected message");
+                    // The logger raises the alert after it has handled the failure, so the batch is gone or kept by then
+                    await WaitUntilAsync(() => !alerts.IsEmpty, "The logger did not report the rejected batch");
+                    server.Answer(PutLogEvents);
+
+                    core.AddMessage("later message");
+                    core.Flush();
+
+                    Assert.True(server.HasAnswered(PutLogEvents, "later message"));
+                    Assert.False(server.HasAnswered(PutLogEvents, "rejected message"));
+                    Assert.Contains(alerts, exception => exception.Message.Contains("dropped"));
+                }
+                finally
+                {
+                    core.Close();
+                }
+            }
+        }
+
+        [Fact]
+        public async Task EventsMoreThan24HoursOlderThanTheNewestEventAreDroppedBeforeSending()
+        {
+            using (var server = new FakeLogService())
+            {
+                AWSLoggerCore core = await CreateCoreWithStreamSetUpAsync(server);
+                try
+                {
+                    DateTime now = DateTime.UtcNow;
+                    // AddMessage always stamps the current time, so the older events are put in the queue directly
+                    EnqueueEvent(core, "too old message", now.AddHours(-25));
+                    EnqueueEvent(core, "old but in range message", now.AddHours(-23));
+                    core.AddMessage("newest message");
+                    core.Flush();
+
+                    Assert.True(server.HasAnswered(PutLogEvents, "newest message"));
+                    Assert.True(server.HasAnswered(PutLogEvents, "old but in range message"));
+                    Assert.False(server.HasArrived(PutLogEvents, "too old message"));
+                }
+                finally
+                {
+                    core.Close();
+                }
+            }
+        }
+
+        [Fact]
+        public async Task RequestsAreSignedForTheRegionWhenAServiceUrlIsSet()
+        {
+            using (var server = new FakeLogService())
+            {
+                AWSLoggerCore core = CreateCore(server, config => config.Region = "eu-west-1");
+                try
+                {
+                    await server.WaitForArrivalAsync(DescribeLogGroups);
+
+                    // The header looks like "AWS4-HMAC-SHA256 Credential=<key>/<date>/<region>/logs/aws4_request, ..."
+                    Assert.Contains("/eu-west-1/logs/aws4_request", server.FirstAuthorizationHeaderOf(DescribeLogGroups));
+                }
+                finally
+                {
+                    core.Close();
+                }
+            }
+        }
+
+        [Fact]
+        public async Task AuthenticationRegionOverridesTheRegionWhenAServiceUrlIsSet()
+        {
+            using (var server = new FakeLogService())
+            {
+                AWSLoggerCore core = CreateCore(server, config =>
+                {
+                    config.Region = "eu-west-1";
+                    config.AuthenticationRegion = "ap-southeast-2";
+                });
+                try
+                {
+                    await server.WaitForArrivalAsync(DescribeLogGroups);
+
+                    Assert.Contains("/ap-southeast-2/logs/aws4_request", server.FirstAuthorizationHeaderOf(DescribeLogGroups));
+                }
+                finally
+                {
+                    core.Close();
+                }
+            }
+        }
+
+        private static AWSLoggerCore CreateCore(FakeLogService server, Action<AWSLoggerConfig> configure = null)
         {
             var config = new AWSLoggerConfig(LogGroup)
             {
@@ -290,7 +392,26 @@ namespace AWS.Logger.UnitTests
                 BatchPushInterval = TimeSpan.FromSeconds(1),
                 LibraryLogFileName = string.Empty,
             };
+            configure?.Invoke(config);
             return new AWSLoggerCore(config, "unit");
+        }
+
+        private static void EnqueueEvent(AWSLoggerCore core, string message, DateTime timestamp)
+        {
+            FieldInfo queueField = typeof(AWSLoggerCore).GetField("_pendingMessageQueue", BindingFlags.Instance | BindingFlags.NonPublic);
+            Assert.NotNull(queueField);
+            var queue = (ConcurrentQueue<InputLogEvent>)queueField.GetValue(core);
+            queue.Enqueue(new InputLogEvent { Timestamp = timestamp, Message = message });
+        }
+
+        private static async Task WaitUntilAsync(Func<bool> condition, string failureMessage)
+        {
+            Stopwatch stopwatch = Stopwatch.StartNew();
+            while (!condition())
+            {
+                Assert.True(stopwatch.Elapsed < TestStepTimeout, failureMessage);
+                await Task.Delay(20);
+            }
         }
 
         private static async Task<AWSLoggerCore> CreateCoreWithStreamSetUpAsync(FakeLogService server)
@@ -317,6 +438,7 @@ namespace AWS.Logger.UnitTests
             private readonly ConcurrentDictionary<string, Func<Task<bool>>> _behaviors = new ConcurrentDictionary<string, Func<Task<bool>>>();
             private readonly ConcurrentQueue<(string Operation, string Body)> _arrivedRequests = new ConcurrentQueue<(string Operation, string Body)>();
             private readonly ConcurrentQueue<(string Operation, string Body)> _answeredRequests = new ConcurrentQueue<(string Operation, string Body)>();
+            private readonly ConcurrentQueue<(string Operation, string Authorization)> _authorizationHeaders = new ConcurrentQueue<(string Operation, string Authorization)>();
             private readonly TaskCompletionSource<bool> _heldRequestsReleased = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
 
             public FakeLogService()
@@ -331,6 +453,13 @@ namespace AWS.Logger.UnitTests
 
             public bool HasAnswered(string operation, string textInRequestBody) =>
                 _answeredRequests.Any(request => request.Operation == operation && request.Body.Contains(textInRequestBody));
+
+            // True when a request for the operation arrived, whether the server answered it or rejected it
+            public bool HasArrived(string operation, string textInRequestBody) =>
+                _arrivedRequests.Any(request => request.Operation == operation && request.Body.Contains(textInRequestBody));
+
+            public string FirstAuthorizationHeaderOf(string operation) =>
+                _authorizationHeaders.FirstOrDefault(header => header.Operation == operation).Authorization;
 
             public void Answer(string operation) => _behaviors[operation] = () => Task.FromResult(true);
 
@@ -400,6 +529,7 @@ namespace AWS.Logger.UnitTests
                     {
                         body = await reader.ReadToEndAsync();
                     }
+                    _authorizationHeaders.Enqueue((operation, context.Request.Headers["Authorization"] ?? string.Empty));
                     _arrivedRequests.Enqueue((operation, body));
 
                     bool isAccepted = !_behaviors.TryGetValue(operation, out Func<Task<bool>> behavior) || await behavior();
