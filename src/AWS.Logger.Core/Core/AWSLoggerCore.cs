@@ -5,6 +5,7 @@ using Amazon.Runtime.CredentialManagement;
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Reflection;
@@ -25,7 +26,7 @@ namespace AWS.Logger.Core
         #region Private Members
         const string EMPTY_MESSAGE = "\t";
         private ConcurrentQueue<InputLogEvent> _pendingMessageQueue = new ConcurrentQueue<InputLogEvent>();
-        private string _currentStreamName = null;
+        private volatile string _currentStreamName = null;
         private LogEventBatch _repo = new LogEventBatch();
         private CancellationTokenSource _cancelStartSource;
         private SemaphoreSlim _flushTriggerEvent;
@@ -33,6 +34,14 @@ namespace AWS.Logger.Core
         private AWSLoggerConfig _config;
         private DateTime _maxBufferTimeStamp = new DateTime();
         private string _logType;
+        private long _queuedMessageCount;
+        private long _successfulServiceCallCount;
+        // Null until a flush has given up waiting
+        private volatile FlushTimeoutRecord _lastFlushTimeout;
+        // True while the log stream has never been set up and the last attempt to set it up failed
+        private volatile bool _isFirstStreamSetupFailing;
+        // When this logger was created. A flush uses it only while the logger has never connected
+        private readonly long _createdTimestamp = Stopwatch.GetTimestamp();
 
         /// <summary>
         /// Internal CloudWatch Logs client
@@ -106,6 +115,7 @@ namespace AWS.Logger.Core
                     {
                         awsConfig.UseHttp = true;
                     }
+                    awsConfig.AuthenticationRegion = _config.Region;
                 }
                 else
                 {
@@ -193,7 +203,9 @@ namespace AWS.Logger.Core
         {
             try
             {
-                Flush();
+                // Messages that a flush has already given up on are not waited for a second time
+                if (!HasFlushTimedOutForQueuedMessages())
+                    Flush();
                 _cancelStartSource.Cancel();
             }
             catch (Exception ex)
@@ -214,6 +226,21 @@ namespace AWS.Logger.Core
 
             if (!_pendingMessageQueue.IsEmpty || !_repo.IsEmpty)
             {
+                TimeSpan flushWait = _config.FlushTimeout;
+                // _currentStreamName stays null until the logger has connected (set up its log stream) once
+                if (_currentStreamName == null)
+                {
+                    // Nothing can be sent before the logger connects. If the last attempt failed, or the logger
+                    // was created more than one FlushTimeout ago and still hasn't connected, the service is
+                    // unreachable and waiting would only delay the caller (e.g. Word closing)
+                    if (_isFirstStreamSetupFailing)
+                        return;
+                    flushWait = _config.FlushTimeout - ElapsedSinceCreated();
+                    if (flushWait <= TimeSpan.Zero)
+                        return;
+                }
+
+                var timeoutRecord = new FlushTimeoutRecord(Interlocked.Read(ref _successfulServiceCallCount), Interlocked.Read(ref _queuedMessageCount));
                 bool lockTaken = false;
                 try
                 {
@@ -235,8 +262,9 @@ namespace AWS.Logger.Core
                     }
 
                     // Waiting for Monitor-Task to complete flush
-                    if (!_flushCompletedEvent.Wait(_config.FlushTimeout, _cancelStartSource.Token))
+                    if (!_flushCompletedEvent.Wait(flushWait, _cancelStartSource.Token))
                     {
+                        _lastFlushTimeout = timeoutRecord;
                         var serviceUrl = GetServiceUrl();
                         LogLibraryServiceError(new TimeoutException($"Flush Timeout - ServiceURL={serviceUrl}, StreamName={_currentStreamName}, PendingMessages={_pendingMessageQueue.Count}, CurrentBatch={_repo.CurrentBatchMessageCount}"), serviceUrl);
                     }
@@ -248,7 +276,33 @@ namespace AWS.Logger.Core
                 }
             }
         }
-        
+
+        private TimeSpan ElapsedSinceCreated() =>
+            TimeSpan.FromSeconds((double)(Stopwatch.GetTimestamp() - _createdTimestamp) / Stopwatch.Frequency);
+
+        // True when a flush timed out, and since that flush started no message was queued and no service call succeeded
+        private bool HasFlushTimedOutForQueuedMessages()
+        {
+            FlushTimeoutRecord lastFlushTimeout = _lastFlushTimeout;
+            return lastFlushTimeout != null
+                && lastFlushTimeout.SuccessfulServiceCallCount == Interlocked.Read(ref _successfulServiceCallCount)
+                && lastFlushTimeout.QueuedMessageCount == Interlocked.Read(ref _queuedMessageCount);
+        }
+
+        // The counts at the moment a flush started
+        private sealed class FlushTimeoutRecord
+        {
+            public FlushTimeoutRecord(long successfulServiceCallCount, long queuedMessageCount)
+            {
+                SuccessfulServiceCallCount = successfulServiceCallCount;
+                QueuedMessageCount = queuedMessageCount;
+            }
+
+            public long SuccessfulServiceCallCount { get; }
+
+            public long QueuedMessageCount { get; }
+        }
+
         private string _cachedServiceUrl;
         private string GetServiceUrl()
         {
@@ -284,6 +338,7 @@ namespace AWS.Logger.Core
                         LogLibraryServiceError(new System.InvalidOperationException(message));
                     }
                     _maxBufferTimeStamp = DateTime.UtcNow;
+                    Interlocked.Increment(ref _queuedMessageCount);
                     _pendingMessageQueue.Enqueue(new InputLogEvent
                     {
                         Timestamp = DateTime.UtcNow,
@@ -293,6 +348,7 @@ namespace AWS.Logger.Core
             }
             else
             {
+                Interlocked.Increment(ref _queuedMessageCount);
                 _pendingMessageQueue.Enqueue(new InputLogEvent
                 {
                     Timestamp = DateTime.UtcNow,
@@ -369,9 +425,12 @@ namespace AWS.Logger.Core
                 try
                 {
                     _currentStreamName = await LogEventTransmissionSetup(token).ConfigureAwait(false);
+                    _isFirstStreamSetupFailing = false;
+                    Interlocked.Increment(ref _successfulServiceCallCount);
                 }
                 catch (OperationCanceledException ex)
                 {
+                    _isFirstStreamSetupFailing = true;
                     if (!_pendingMessageQueue.IsEmpty)
                         LogLibraryServiceError(ex);
                     if (token.IsCancellationRequested)
@@ -384,6 +443,7 @@ namespace AWS.Logger.Core
                 {
                     // We don't want to kill the main monitor loop. We will simply log the error, then continue.
                     // If it is an OperationCancelledException, die
+                    _isFirstStreamSetupFailing = true;
                     LogLibraryServiceError(ex);
                     await Task.Delay(Math.Max(100, DateTime.UtcNow.Second * 10), token);
                 }
@@ -430,9 +490,47 @@ namespace AWS.Logger.Core
                 }
                 catch (Exception ex)
                 {
+                    //drop logs in sending batch since those logs may cause exceptions
+                    _repo.Reset();
                     // We don't want to kill the main monitor loop. We will simply log the error, then continue.
                     // If it is an OperationCancelledException, die
-                    LogLibraryServiceError(ex);
+                    LogLibraryServiceError(new Exception("Logs in the sending batch are dropped because of exceptions", ex));
+                }
+            }
+        }
+
+        private void PrepareLogEventBatchForSending()
+        {
+            //Make sure the log events are in the right order.
+            _repo._request.LogEvents.Sort((ev1, ev2) =>
+                ev1.Timestamp.GetValueOrDefault().CompareTo(ev2.Timestamp.GetValueOrDefault()));
+            if (_repo._request.LogEvents.Count > 0)
+            {
+                DateTime? latestLogDateTime = _repo._request.LogEvents.Last().Timestamp;
+                if (!latestLogDateTime.HasValue)
+                {
+                    latestLogDateTime = DateTime.UtcNow;
+                }
+                //avoid the error that the log events should be in a 24 hours range
+                //https://boto3.amazonaws.com/v1/documentation/api/latest/reference/services/logs/client/put_log_events.html#put-log-events
+                while (_repo._request.LogEvents.Count > 0)
+                {
+                    var firstTimestamp = _repo._request.LogEvents.First().Timestamp;
+                    if (!firstTimestamp.HasValue)
+                    {
+                        // Skip events with null timestamps or remove them
+                        _repo.RemoveMessageAt(0);
+                        continue;
+                    }
+
+                    if ((latestLogDateTime - firstTimestamp.Value) > TimeSpan.FromHours(24))
+                    {
+                        _repo.RemoveMessageAt(0);
+                    }
+                    else
+                    {
+                        break; // Events are sorted, so we can stop checking
+                    }
                 }
             }
         }
@@ -446,10 +544,9 @@ namespace AWS.Logger.Core
         {
             try
             {
-                //Make sure the log events are in the right order.
-                _repo._request.LogEvents.Sort((ev1, ev2) => 
-                    ev1.Timestamp.GetValueOrDefault().CompareTo(ev2.Timestamp.GetValueOrDefault()));
+                PrepareLogEventBatchForSending();
                 var response = await _client.Value.PutLogEventsAsync(_repo._request, token).ConfigureAwait(false);
+                Interlocked.Increment(ref _successfulServiceCallCount);
                 _repo.Reset();
             }
             catch (ResourceNotFoundException ex)
@@ -458,6 +555,7 @@ namespace AWS.Logger.Core
                 LogLibraryServiceError(ex);
 
                 _currentStreamName = await LogEventTransmissionSetup(token).ConfigureAwait(false);
+                Interlocked.Increment(ref _successfulServiceCallCount);
             }
         }
 
@@ -681,6 +779,18 @@ namespace AWS.Logger.Core
                 Encoding unicode = Encoding.Unicode;
                 _totalMessageSize += unicode.GetMaxByteCount(ev.Message.Length);
                 _request.LogEvents.Add(ev);
+            }
+
+            public void RemoveMessageAt(int index)
+            {
+                if (index < 0 || index >= _request.LogEvents.Count)
+                {
+                    return;
+                }
+                Encoding unicode = Encoding.Unicode;
+                InputLogEvent ev = _request.LogEvents[index];
+                _totalMessageSize -= unicode.GetMaxByteCount(ev.Message.Length);
+                _request.LogEvents.RemoveAt(index);
             }
 
             public void Reset()
