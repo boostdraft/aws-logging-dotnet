@@ -23,11 +23,18 @@ namespace AWS.Logger.Core
     {
         const int MAX_MESSAGE_SIZE_IN_BYTES = 256000;
 
+        /// <summary>
+        /// How many times in a row the same batch may time out before it is dropped.
+        /// </summary>
+        const int MAX_CONSECUTIVE_SEND_TIMEOUTS = 3;
+
         #region Private Members
         const string EMPTY_MESSAGE = "\t";
         private ConcurrentQueue<InputLogEvent> _pendingMessageQueue = new ConcurrentQueue<InputLogEvent>();
         private volatile string _currentStreamName = null;
         private LogEventBatch _repo = new LogEventBatch();
+        // Timed-out sends of the current batch in a row. Only the monitor thread uses it.
+        private int _consecutiveSendTimeouts;
         private CancellationTokenSource _cancelStartSource;
         private SemaphoreSlim _flushTriggerEvent;
         private ManualResetEventSlim _flushCompletedEvent;
@@ -453,7 +460,9 @@ namespace AWS.Logger.Core
             {
                 try
                 {
-                    while (_pendingMessageQueue.TryDequeue(out var inputLogEvent))
+                    // Peek first and dequeue only after the event is in a batch, so an event is not lost
+                    // when sending the current batch throws. The monitor is the only consumer of the queue.
+                    while (_pendingMessageQueue.TryPeek(out var inputLogEvent))
                     {
                         // See if new message will cause the current batch to violote the size constraint.
                         // If so send the current batch now before adding more to the batch of messages to send.
@@ -463,6 +472,7 @@ namespace AWS.Logger.Core
                         }
 
                         _repo.AddMessage(inputLogEvent);
+                        _pendingMessageQueue.TryDequeue(out _);
                     }
 
                     if (_repo.ShouldSendRequest(_config.MaxQueuedMessages) || (executeFlush && !_repo.IsEmpty))
@@ -480,6 +490,13 @@ namespace AWS.Logger.Core
                     // Workaround to handle timeouts of .net httpclient 
                     // https://github.com/dotnet/corefx/issues/20296
                     LogLibraryServiceError(ex);
+
+                    // Keep the batch and send it again, but only a few times in a row. Without a limit, a service
+                    // that accepts connections and never answers makes the same batch go out again and again.
+                    if (++_consecutiveSendTimeouts >= MAX_CONSECUTIVE_SEND_TIMEOUTS)
+                    {
+                        DropSendingBatch(ex);
+                    }
                 }
                 catch (OperationCanceledException ex)
                 {
@@ -490,13 +507,21 @@ namespace AWS.Logger.Core
                 }
                 catch (Exception ex)
                 {
-                    //drop logs in sending batch since those logs may cause exceptions
-                    _repo.Reset();
                     // We don't want to kill the main monitor loop. We will simply log the error, then continue.
                     // If it is an OperationCancelledException, die
-                    LogLibraryServiceError(new Exception("Logs in the sending batch are dropped because of exceptions", ex));
+                    DropSendingBatch(ex);
                 }
             }
+        }
+
+        /// <summary>
+        /// Drops the logs in the sending batch, since those logs may cause exceptions, and reports it.
+        /// </summary>
+        private void DropSendingBatch(Exception ex)
+        {
+            _repo.Reset();
+            _consecutiveSendTimeouts = 0;
+            LogLibraryServiceError(new Exception("Logs in the sending batch are dropped because of exceptions", ex));
         }
 
         private void PrepareLogEventBatchForSending()
@@ -548,6 +573,7 @@ namespace AWS.Logger.Core
                 var response = await _client.Value.PutLogEventsAsync(_repo._request, token).ConfigureAwait(false);
                 Interlocked.Increment(ref _successfulServiceCallCount);
                 _repo.Reset();
+                _consecutiveSendTimeouts = 0;
             }
             catch (ResourceNotFoundException ex)
             {
@@ -617,6 +643,7 @@ namespace AWS.Logger.Core
             }
 
             _repo = new LogEventBatch(_config.LogGroup, currentStreamName, Convert.ToInt32(_config.BatchPushInterval.TotalSeconds), _config.BatchSizeInBytes);
+            _consecutiveSendTimeouts = 0;
 
             return currentStreamName;
         }

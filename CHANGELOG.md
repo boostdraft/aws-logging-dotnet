@@ -3,6 +3,8 @@
 ### AWS.Logger.Core (4.0.3-boostdraft.1)
 * Add the BoostDraft changes on top of AWS.Logger.Core 4.0.3 (AWSSDK.CloudWatchLogs 4.x):
   * Do not resend a batch of log events whose PutLogEvents call fails; the batch is dropped and the failure is reported through LogLibraryAlert.
+  * Send a batch again after a request that the HTTP client canceled (an `OperationCanceledException` the logger did not ask for) only up to 3 times in a row; then drop the batch and report it through LogLibraryAlert in the same way.
+  * Keep a log event that is waiting for room in the batch when sending the batch fails, instead of losing it.
   * Set the authentication region from `Region` when `ServiceUrl` is set. The optional `AuthenticationRegion` property still overrides it.
   * Drop log events that are more than 24 hours older than the newest event of the batch before sending, because CloudWatch Logs rejects such batches.
   * Do not repeat the flush wait: `Close` skips its flush when a flush has already timed out and nothing was queued and no service call succeeded since.
