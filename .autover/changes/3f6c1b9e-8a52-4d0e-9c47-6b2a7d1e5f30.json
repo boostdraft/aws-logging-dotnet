@@ -1,0 +1,18 @@
+{
+  "Projects": [
+    {
+      "Name": "AWS.Logger.Core",
+      "Type": "Patch",
+      "ChangelogMessages": [
+        "Do not resend logs that cause exceptions"
+      ]
+    },
+    {
+      "Name": "NLog.AWS.Logger",
+      "Type": "Patch",
+      "ChangelogMessages": [
+        "Update AWS.Logger.Core dependency"
+      ]
+    }
+  ]
+}
