@@ -4,10 +4,13 @@ using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Net;
+using System.Net.Http;
 using System.Net.Sockets;
 using System.Reflection;
 using System.Text;
+using System.Threading;
 using System.Threading.Tasks;
+using Amazon.CloudWatchLogs;
 using Amazon.CloudWatchLogs.Model;
 using Amazon.Runtime;
 using AWS.Logger.Core;
@@ -29,6 +32,10 @@ namespace AWS.Logger.UnitTests
         private static readonly TimeSpan SlowAnswerDelay = TimeSpan.FromMilliseconds(500);
         // The logger only starts a second setup attempt after it has handled the failure of the first
         private const int SetupAttemptsThatProveOneFailed = 2;
+        // The client gives up on a request after this long, which the logger sees as a timed-out send
+        private static readonly TimeSpan ClientTimeout = TimeSpan.FromMilliseconds(500);
+        // Must equal MAX_CONSECUTIVE_SEND_TIMEOUTS in AWSLoggerCore
+        private const int MaxConsecutiveSendTimeouts = 3;
         // One request for the message that proves the stream is set up, then one for the first test message
         private const int RequestsUntilFirstMessageIsBeingSent = 2;
 
@@ -312,6 +319,132 @@ namespace AWS.Logger.UnitTests
         }
 
         [Fact]
+        public async Task ABatchThatTimesOutAtTheClientIsSentAtMostThreeTimesThenDroppedAndReported()
+        {
+            using (var server = new FakeLogService())
+            {
+                AWSLoggerCore core = await CreateCoreWithStreamSetUpAsync(server, config =>
+                    config.PreconfiguredServiceClient = CreateClientWithShortTimeout(server));
+                try
+                {
+                    var alerts = new ConcurrentQueue<Exception>();
+                    core.LogLibraryAlert += (sender, e) => alerts.Enqueue(e.Exception);
+
+                    server.Hold(PutLogEvents);
+                    core.AddMessage("timed out message");
+                    await WaitUntilAsync(() => alerts.Any(exception => exception.Message.Contains("dropped")),
+                        "The logger did not report the dropped batch");
+                    // Long enough for more requests to arrive if the logger kept sending the batch
+                    await Task.Delay(ClientTimeout * 4);
+
+                    // How the SDK reports a timeout decides whether the batch is dropped after one send or after three
+                    Assert.InRange(server.CountArrived(PutLogEvents, "timed out message"), 1, MaxConsecutiveSendTimeouts);
+                    Assert.Single(alerts, exception => exception.Message.Contains("dropped"));
+                }
+                finally
+                {
+                    server.ReleaseHeldRequests();
+                    core.Close();
+                }
+            }
+        }
+
+        [Fact]
+        public async Task ABatchWhoseSendIsCanceledByTheClientIsSentThreeTimesThenDroppedAndReported()
+        {
+            using (var server = new FakeLogService())
+            {
+                var handler = new CancelingPutLogEventsHandler();
+                AWSLoggerCore core = await CreateCoreWithStreamSetUpAsync(server, config =>
+                    config.PreconfiguredServiceClient = CreateClientWith(server, handler));
+                try
+                {
+                    var alerts = new ConcurrentQueue<Exception>();
+                    core.LogLibraryAlert += (sender, e) => alerts.Enqueue(e.Exception);
+
+                    handler.CancelNextSends(int.MaxValue);
+                    core.AddMessage("canceled message");
+                    await WaitUntilAsync(() => alerts.Any(exception => exception.Message.Contains("dropped")),
+                        "The logger did not report the dropped batch");
+                    // Long enough for more requests to arrive if the logger kept sending the batch
+                    await Task.Delay(TimeSpan.FromSeconds(2));
+
+                    Assert.Equal(MaxConsecutiveSendTimeouts, handler.CountSent("canceled message"));
+                    Assert.Single(alerts, exception => exception.Message.Contains("dropped"));
+                }
+                finally
+                {
+                    core.Close();
+                }
+            }
+        }
+
+        [Fact]
+        public async Task TheCountOfCanceledSendsStartsAgainAfterASuccessfulSend()
+        {
+            using (var server = new FakeLogService())
+            {
+                var handler = new CancelingPutLogEventsHandler();
+                AWSLoggerCore core = await CreateCoreWithStreamSetUpAsync(server, config =>
+                    config.PreconfiguredServiceClient = CreateClientWith(server, handler));
+                try
+                {
+                    var alerts = new ConcurrentQueue<Exception>();
+                    core.LogLibraryAlert += (sender, e) => alerts.Enqueue(e.Exception);
+
+                    // Two canceled sends and then a good one, twice: no batch is canceled three times in a row.
+                    // Four canceled sends in all, so without the reset the second round would drop its batch.
+                    for (int round = 0; round < 2; round++)
+                    {
+                        string message = $"message of round {round}";
+                        handler.CancelNextSends(MaxConsecutiveSendTimeouts - 1);
+                        core.AddMessage(message);
+                        await WaitUntilAsync(() => server.HasAnswered(PutLogEvents, message), "The batch was not sent after the cancellations");
+                        Assert.Equal(MaxConsecutiveSendTimeouts, handler.CountSent(message));
+                    }
+
+                    Assert.DoesNotContain(alerts, exception => exception.Message.Contains("dropped"));
+                }
+                finally
+                {
+                    core.Close();
+                }
+            }
+        }
+
+        [Fact]
+        public async Task AnEventWaitingForTheBatchToBeSentIsNotLostWhenSendingTheBatchFails()
+        {
+            using (var server = new FakeLogService())
+            {
+                // Small enough that the second message does not fit in the batch of the first (each takes 44 bytes)
+                AWSLoggerCore core = await CreateCoreWithStreamSetUpAsync(server, config => config.BatchSizeInBytes = 60);
+                try
+                {
+                    var alerts = new ConcurrentQueue<Exception>();
+                    core.LogLibraryAlert += (sender, e) => alerts.Enqueue(e.Exception);
+
+                    server.Reject(PutLogEvents);
+                    // Both are queued before the logger looks at the queue, so it has to send the first to make room
+                    EnqueueEvent(core, "first of two messages", DateTime.UtcNow);
+                    EnqueueEvent(core, "second of two messages", DateTime.UtcNow);
+                    await WaitUntilAsync(() => alerts.Any(exception => exception.Message.Contains("dropped")),
+                        "The logger did not report the rejected batch");
+                    server.Answer(PutLogEvents);
+
+                    core.Flush();
+
+                    Assert.True(server.HasAnswered(PutLogEvents, "second of two messages"));
+                    Assert.False(server.HasAnswered(PutLogEvents, "first of two messages"));
+                }
+                finally
+                {
+                    core.Close();
+                }
+            }
+        }
+
+        [Fact]
         public async Task EventsMoreThan24HoursOlderThanTheNewestEventAreDroppedBeforeSending()
         {
             using (var server = new FakeLogService())
@@ -414,9 +547,71 @@ namespace AWS.Logger.UnitTests
             }
         }
 
-        private static async Task<AWSLoggerCore> CreateCoreWithStreamSetUpAsync(FakeLogService server)
+        // The SDK must not retry by itself, so that every request the server sees is one send of the logger
+        private static IAmazonCloudWatchLogs CreateClientWithShortTimeout(FakeLogService server) =>
+            new AmazonCloudWatchLogsClient(new BasicAWSCredentials("test-access-key", "test-secret-key"), new AmazonCloudWatchLogsConfig
+            {
+                ServiceURL = server.Url,
+                UseHttp = true,
+                AuthenticationRegion = "us-west-2",
+                Timeout = ClientTimeout,
+                MaxErrorRetry = 0,
+            });
+
+        private static IAmazonCloudWatchLogs CreateClientWith(FakeLogService server, HttpMessageHandler handler) =>
+            new AmazonCloudWatchLogsClient(new BasicAWSCredentials("test-access-key", "test-secret-key"), new AmazonCloudWatchLogsConfig
+            {
+                ServiceURL = server.Url,
+                UseHttp = true,
+                AuthenticationRegion = "us-west-2",
+                MaxErrorRetry = 0,
+                HttpClientFactory = new HandlerHttpClientFactory(handler),
+            });
+
+        private sealed class HandlerHttpClientFactory : Amazon.Runtime.HttpClientFactory
         {
-            AWSLoggerCore core = CreateCore(server);
+            private readonly HttpMessageHandler _handler;
+
+            public HandlerHttpClientFactory(HttpMessageHandler handler) => _handler = handler;
+
+            public override HttpClient CreateHttpClient(IClientConfig clientConfig) => new HttpClient(_handler, disposeHandler: false);
+
+            public override bool UseSDKHttpClientCaching(IClientConfig clientConfig) => false;
+        }
+
+        // Stands in for an HTTP stack that ends a send with an OperationCanceledException the logger did not ask for
+        private sealed class CancelingPutLogEventsHandler : DelegatingHandler
+        {
+            private readonly ConcurrentQueue<string> _putLogEventsBodies = new ConcurrentQueue<string>();
+
+            public CancelingPutLogEventsHandler() : base(new HttpClientHandler())
+            {
+            }
+
+            private int _sendsToCancel;
+
+            public void CancelNextSends(int count) => Volatile.Write(ref _sendsToCancel, count);
+
+            public int CountSent(string textInRequestBody) => _putLogEventsBodies.Count(body => body.Contains(textInRequestBody));
+
+            protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+            {
+                bool isPutLogEvents = request.Headers.TryGetValues("X-Amz-Target", out var targets) && targets.Any(target => target.EndsWith("." + PutLogEvents));
+                if (isPutLogEvents)
+                {
+                    _putLogEventsBodies.Enqueue(await request.Content.ReadAsStringAsync());
+                    if (Interlocked.Decrement(ref _sendsToCancel) >= 0)
+                    {
+                        throw new OperationCanceledException("Canceled by the test handler");
+                    }
+                }
+                return await base.SendAsync(request, cancellationToken);
+            }
+        }
+
+        private static async Task<AWSLoggerCore> CreateCoreWithStreamSetUpAsync(FakeLogService server, Action<AWSLoggerConfig> configure = null)
+        {
+            AWSLoggerCore core = CreateCore(server, configure);
             core.AddMessage("message that proves the stream is set up");
             await server.WaitForAnswerAsync(PutLogEvents);
             // Returns once the logger has handled that answer
@@ -457,6 +652,19 @@ namespace AWS.Logger.UnitTests
             // True when a request for the operation arrived, whether the server answered it or rejected it
             public bool HasArrived(string operation, string textInRequestBody) =>
                 _arrivedRequests.Any(request => request.Operation == operation && request.Body.Contains(textInRequestBody));
+
+            public int CountArrived(string operation, string textInRequestBody) =>
+                _arrivedRequests.Count(request => request.Operation == operation && request.Body.Contains(textInRequestBody));
+
+            public async Task WaitForArrivalsWithTextAsync(string operation, string textInRequestBody, int arrivalCount)
+            {
+                Stopwatch stopwatch = Stopwatch.StartNew();
+                while (CountArrived(operation, textInRequestBody) < arrivalCount)
+                {
+                    Assert.True(stopwatch.Elapsed < TestStepTimeout, $"The test server saw fewer than {arrivalCount} {operation} requests with \"{textInRequestBody}\"");
+                    await Task.Delay(20);
+                }
+            }
 
             public string FirstAuthorizationHeaderOf(string operation) =>
                 _authorizationHeaders.FirstOrDefault(header => header.Operation == operation).Authorization;
